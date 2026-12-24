@@ -1,36 +1,21 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Folio frontend
 
-## Getting Started
+The Next.js UI provides a document-grounded chat experience and a workspace for uploading and managing documents. Requests use the same-origin `/api/backend` path; the Next.js rewrite proxies them to the backend and avoids browser CORS configuration.
 
-First, run the development server:
+## Run locally
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+Start the backend from `Backend`:
+
+```powershell
+python -m uvicorn app.api.main:app --host 127.0.0.1 --port 8000 --env-file .env
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Then start the frontend from `frontend`:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```powershell
+npm run dev
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+By default, the proxy targets `http://127.0.0.1:8000`. Set `BACKEND_API_URL` in the frontend environment to use a different backend origin. This value is consumed by Next.js server configuration and is not exposed as a client-side secret.
 
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+The chat is available at `/chat` (also the home page) and sends questions to `POST /chat`. Answers include the retrieved source passages. The document workspace at `/document` supports uploading, searching, loading additional results, viewing processing status, retrying failed processing, and deleting documents. Backend upload-size limits and accepted file formats remain authoritative.
