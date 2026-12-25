@@ -1,16 +1,34 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import Link from "next/link";
 
-import { askDocuments, type ChatSource } from "@/lib/chat";
+import MarkdownContent from "@/components/markdown-content";
+import {
+  askDocuments,
+  ChatApiError,
+  deleteConversation,
+  getConversation,
+  listConversations,
+  renameConversation,
+  type ChatSource,
+  type ConversationSummary,
+} from "@/lib/chat";
 
 type Message = {
-  id: number;
+  id: string;
   role: "assistant" | "user";
   content: string;
   sources?: ChatSource[];
   isError?: boolean;
+  retryQuestion?: string;
 };
 
 const SUGGESTIONS = [
@@ -24,17 +42,58 @@ function sourceLabel(source: ChatSource, index: number): string {
   if (typeof path === "string" && path.length > 0) {
     return path.split(/[\\/]/).pop() || path;
   }
+  const title = source.metadata.title;
+  if (typeof title === "string" && title.length > 0) {
+    return title;
+  }
   return `Source ${index + 1}`;
+}
+
+function sourceUrl(source: ChatSource): string | null {
+  const url = source.metadata.url;
+  return typeof url === "string" && /^https?:\/\//i.test(url) ? url : null;
+}
+
+function closeOptionsMenu(event: MouseEvent<HTMLButtonElement>) {
+  event.currentTarget.closest("details")?.removeAttribute("open");
 }
 
 export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [question, setQuestion] = useState("");
   const [isSending, setIsSending] = useState(false);
-  const [conversationId, setConversationId] = useState(0);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [deletingConversationId, setDeletingConversationId] = useState<string | null>(
+    null,
+  );
+  const [renamingConversationId, setRenamingConversationId] = useState<string | null>(
+    null,
+  );
+  const [historyError, setHistoryError] = useState("");
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const nextMessageId = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    void listConversations()
+      .then((items) => {
+        if (!active) return;
+        setConversations(items);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setHistoryError(
+            error instanceof Error ? error.message : "Saved chats could not be loaded.",
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const element = transcript.current;
@@ -43,44 +102,60 @@ export default function ChatPage() {
     }
   }, [messages, isSending]);
 
-  const sendQuestion = async (rawQuestion: string) => {
+  const sendQuestion = async (rawQuestion: string, retryMessageId?: string) => {
     const text = rawQuestion.trim();
     if (!text || isSending) return;
 
-    nextMessageId.current += 1;
-    const userMessage: Message = {
-      id: nextMessageId.current,
-      role: "user",
-      content: text,
-    };
-    setMessages((current) => [...current, userMessage]);
+    if (retryMessageId) {
+      setMessages((current) => current.filter((message) => message.id !== retryMessageId));
+    } else {
+      nextMessageId.current += 1;
+      const userMessage: Message = {
+        id: `local-${nextMessageId.current}`,
+        role: "user",
+        content: text,
+      };
+      setMessages((current) => [...current, userMessage]);
+    }
     setQuestion("");
     setIsSending(true);
 
     try {
-      const result = await askDocuments(text);
+      const result = await askDocuments(text, 5, conversationId ?? undefined);
+      setConversationId(result.conversation_id);
       nextMessageId.current += 1;
       setMessages((current) => [
         ...current,
         {
-          id: nextMessageId.current,
+          id: `local-${nextMessageId.current}`,
           role: "assistant",
           content: result.synthesized_answer || result.answer,
           sources: result.sources,
         },
       ]);
+      setHistoryError("");
+      try {
+        setConversations(await listConversations());
+      } catch (error) {
+        setHistoryError(
+          error instanceof Error ? error.message : "Saved chats could not be refreshed.",
+        );
+      }
     } catch (error) {
       nextMessageId.current += 1;
       setMessages((current) => [
         ...current,
         {
-          id: nextMessageId.current,
+          id: `local-${nextMessageId.current}`,
           role: "assistant",
           content:
             error instanceof Error
               ? error.message
               : "The question could not be answered. Please try again.",
           isError: true,
+          retryQuestion: error instanceof ChatApiError && error.status === 500
+            ? text
+            : undefined,
         },
       ]);
       setQuestion(text);
@@ -106,14 +181,103 @@ export default function ChatPage() {
     if (isSending) return;
     setMessages([]);
     setQuestion("");
-    setConversationId((current) => current + 1);
+    setConversationId(null);
     composer.current?.focus();
   };
 
+  const openConversation = async (id: string) => {
+    if (
+      isSending ||
+      deletingConversationId ||
+      renamingConversationId ||
+      id === conversationId
+    ) return;
+    try {
+      const conversation = await getConversation(id);
+      setConversationId(conversation.id);
+      setMessages(
+        conversation.messages.map((message) => ({
+          id: message.id,
+          role: message.role,
+          content: message.content,
+          sources: message.sources,
+        })),
+      );
+      setHistoryError("");
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "This chat could not be opened.",
+      );
+    }
+  };
+
+  const removeConversation = async (conversation: ConversationSummary) => {
+    if (
+      isSending ||
+      deletingConversationId ||
+      renamingConversationId ||
+      !window.confirm(`Delete "${conversation.title}" and its messages?`)
+    ) {
+      return;
+    }
+
+    setDeletingConversationId(conversation.id);
+    setHistoryError("");
+    try {
+      await deleteConversation(conversation.id);
+      setConversations((current) =>
+        current.filter((item) => item.id !== conversation.id),
+      );
+      if (conversationId === conversation.id) {
+        setConversationId(null);
+        setMessages([]);
+        setQuestion("");
+      }
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "The chat could not be deleted.",
+      );
+    } finally {
+      setDeletingConversationId(null);
+    }
+  };
+
+  const renameConversationEntry = async (conversation: ConversationSummary) => {
+    if (isSending || deletingConversationId || renamingConversationId) return;
+    const title = window.prompt("Rename chat", conversation.title);
+    if (title === null) return;
+    const cleanTitle = title.trim();
+    if (!cleanTitle || cleanTitle.length > 100) {
+      setHistoryError("Chat names must contain 1 to 100 characters.");
+      return;
+    }
+
+    setRenamingConversationId(conversation.id);
+    setHistoryError("");
+    try {
+      const renamed = await renameConversation(conversation.id, cleanTitle);
+      setConversations((current) =>
+        current
+          .map((item) => (item.id === renamed.id ? renamed : item))
+          .sort(
+            (left, right) =>
+              new Date(right.updated_at).getTime() -
+              new Date(left.updated_at).getTime(),
+          ),
+      );
+    } catch (error) {
+      setHistoryError(
+        error instanceof Error ? error.message : "The chat could not be renamed.",
+      );
+    } finally {
+      setRenamingConversationId(null);
+    }
+  };
+
   return (
-    <div className="workspace chat-workspace">
+    <div className={`workspace chat-workspace${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
       <div className="workspace-body">
-        <aside className="sidebar chat-sidebar">
+        <aside className="sidebar chat-sidebar" id="chat-sidebar">
           <div className="sidebar-header">
             <Link className="brand" href="/chat" aria-label="Folio chat home">
               <span className="brand-mark" aria-hidden="true">
@@ -184,65 +348,140 @@ export default function ChatPage() {
                 <span className="sidebar-label">Documents</span>
               </Link>
             </nav>
+            <button
+              className="chat-sidebar-new"
+              type="button"
+              title="New chat"
+              aria-label="New chat"
+              onClick={startNewChat}
+              disabled={isSending}
+            >
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path
+                  d="M10 4v12m-6-6h12"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <span>New chat</span>
+            </button>
           </div>
+          <section className="saved-chat-section" aria-label="Saved chats">
+            <p className="sidebar-heading">RECENT CHATS</p>
+            <div className="saved-chat-list">
+              {conversations.map((conversation) => {
+                const isDeleting = deletingConversationId === conversation.id;
+                const isRenaming = renamingConversationId === conversation.id;
+                const isBusy =
+                  isSending ||
+                  deletingConversationId !== null ||
+                  renamingConversationId !== null;
+                return (
+                  <div className="saved-chat-row" key={conversation.id}>
+                    <button
+                      className={`saved-chat${conversation.id === conversationId ? " active" : ""}`}
+                      type="button"
+                      title={conversation.title}
+                      onClick={() => void openConversation(conversation.id)}
+                      disabled={isBusy}
+                    >
+                      {conversation.title}
+                    </button>
+                    <details className="row-options" name="chat-options">
+                      <summary
+                        aria-label={`More options for chat: ${conversation.title}`}
+                        title="More options"
+                      >
+                        <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                          <circle cx="10" cy="4.5" r="1.2" />
+                          <circle cx="10" cy="10" r="1.2" />
+                          <circle cx="10" cy="15.5" r="1.2" />
+                        </svg>
+                      </summary>
+                      <div
+                        className="row-options-menu"
+                        role="group"
+                        aria-label={`Chat actions for ${conversation.title}`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            closeOptionsMenu(event);
+                            void renameConversationEntry(conversation);
+                          }}
+                          disabled={isBusy}
+                        >
+                          {isRenaming ? "Saving…" : "Edit"}
+                        </button>
+                        <button
+                          className="row-options-danger"
+                          type="button"
+                          onClick={(event) => {
+                            closeOptionsMenu(event);
+                            void removeConversation(conversation);
+                          }}
+                          disabled={isBusy}
+                        >
+                          {isDeleting ? "Deleting…" : "Delete"}
+                        </button>
+                      </div>
+                    </details>
+                  </div>
+                );
+              })}
+            </div>
+            {historyError && <p className="saved-chat-error" role="alert">{historyError}</p>}
+          </section>
           <div className="sidebar-footer">
             <span className="chat-grounded-note">
               <span className="service-dot" />
-              <span className="service-label">Grounded in your library</span>
+              <span className="service-label">Library · web when configured</span>
             </span>
           </div>
         </aside>
 
         <main className="main-content chat-main">
           <header className="chat-header">
-            <div>
-              <p className="chat-eyebrow">YOUR DOCUMENTS, READY TO ANSWER</p>
-              <h1>Ask your library</h1>
-              <p className="chat-subtitle">
-                Ask a question and get an answer grounded in your indexed documents.
-              </p>
-            </div>
-            <div className="chat-header-actions">
-              <Link className="secondary-button chat-documents-link" href="/document">
-                Manage documents
-              </Link>
+            <div className="chat-header-title-group">
               <button
-                className="new-chat-button"
+                className="chat-sidebar-toggle"
                 type="button"
-                onClick={startNewChat}
-                disabled={isSending || messages.length === 0}
+                aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                aria-controls="chat-sidebar"
+                aria-expanded={!sidebarCollapsed}
+                title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
               >
-                <span aria-hidden="true">+</span>
-                New chat
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <rect
+                    x="2.75"
+                    y="3.25"
+                    width="14.5"
+                    height="13.5"
+                    rx="2"
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                  />
+                  <path
+                    d={sidebarCollapsed ? "M7 3.75v12.5M10 7l3 3-3 3" : "M7 3.75v12.5M13 7l-3 3 3 3"}
+                    stroke="currentColor"
+                    strokeWidth="1.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
               </button>
+              <h1 className="chat-conversation-title">
+                {conversationId
+                  ? conversations.find((conversation) => conversation.id === conversationId)?.title ??
+                    "Research chat"
+                  : "New chat"}
+              </h1>
             </div>
           </header>
 
           <section className="chat-panel" aria-label="Document chat">
-            <div className="chat-panel-top">
-              <div className="chat-panel-title">
-                <span className="chat-spark" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" fill="none">
-                    <path
-                      d="m12 2.75 1.9 6.2 6.35 2.05-6.35 2.05-1.9 6.2-1.9-6.2-6.35-2.05L10.1 8.95 12 2.75Z"
-                      stroke="currentColor"
-                      strokeWidth="1.55"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="m19 15.5.8 2.45 2.45.8-2.45.8L19 22l-.8-2.45-2.45-.8 2.45-.8.8-2.45Z"
-                      fill="currentColor"
-                    />
-                  </svg>
-                </span>
-                <span>
-                  <strong>Folio assistant</strong>
-                  <small>Answers with retrieved source passages</small>
-                </span>
-              </div>
-              <span className="chat-model-pill">GROQ · RAG</span>
-            </div>
-
             <div
               className="chat-transcript"
               key={conversationId}
@@ -270,11 +509,11 @@ export default function ChatPage() {
                       />
                     </svg>
                   </span>
-                  <p className="chat-welcome-kicker">START A CONVERSATION</p>
-                  <h2>What would you like to know?</h2>
+                  <p className="chat-welcome-kicker">DOCUMENT Q&amp;A</p>
+                  <h2>What would you like to explore?</h2>
                   <p className="chat-welcome-copy">
-                    I’ll search your indexed files and include the passages that
-                    support each answer.
+                    Ask a question about your files. Folio brings together relevant
+                    passages and points you to the sources.
                   </p>
                   <div className="chat-suggestions" aria-label="Suggested questions">
                     {SUGGESTIONS.map((suggestion) => (
@@ -284,8 +523,8 @@ export default function ChatPage() {
                         onClick={() => void sendQuestion(suggestion)}
                         disabled={isSending}
                       >
-                        <span aria-hidden="true">↗</span>
-                        {suggestion}
+                        <span className="suggestion-arrow" aria-hidden="true">↗</span>
+                        <span className="suggestion-text">{suggestion}</span>
                       </button>
                     ))}
                   </div>
@@ -310,8 +549,26 @@ export default function ChatPage() {
                           className="message-content"
                           role={message.isError ? "alert" : undefined}
                         >
-                          {message.content}
+                          {message.role === "assistant" && !message.isError ? (
+                            <MarkdownContent content={message.content} />
+                          ) : (
+                            message.content
+                          )}
                         </div>
+                        {message.retryQuestion && (
+                          <button
+                            className="chat-retry-button"
+                            type="button"
+                            disabled={isSending}
+                            onClick={() => {
+                              if (message.retryQuestion) {
+                                void sendQuestion(message.retryQuestion, message.id);
+                              }
+                            }}
+                          >
+                            Retry
+                          </button>
+                        )}
                         {message.sources && message.sources.length > 0 && (
                           <details className="message-sources">
                             <summary>
@@ -332,7 +589,17 @@ export default function ChatPage() {
                                         <path d="M11.5 3v4h4M7 10h6M7 13h6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
                                       </svg>
                                     </span>
-                                    <strong>{sourceLabel(source, index)}</strong>
+                                    {sourceUrl(source) ? (
+                                      <a
+                                        href={sourceUrl(source) ?? undefined}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                      >
+                                        {sourceLabel(source, index)}
+                                      </a>
+                                    ) : (
+                                      <strong>{sourceLabel(source, index)}</strong>
+                                    )}
                                   </div>
                                   <p>{source.text}</p>
                                 </article>
@@ -351,7 +618,7 @@ export default function ChatPage() {
                         <i />
                         <i />
                       </span>
-                      <span>Searching your documents…</span>
+                      <span>Researching your question…</span>
                     </div>
                   )}
                 </div>
@@ -361,7 +628,7 @@ export default function ChatPage() {
             <div className="chat-composer-wrap">
               <form className="chat-composer" onSubmit={handleSubmit}>
                 <label className="visually-hidden" htmlFor="chat-question">
-                  Ask a question about your documents
+                  Ask a question about your documents or the web
                 </label>
                 <textarea
                   id="chat-question"
@@ -370,7 +637,7 @@ export default function ChatPage() {
                   value={question}
                   onChange={(event) => setQuestion(event.target.value)}
                   onKeyDown={handleComposerKeyDown}
-                  placeholder="Ask a question about your documents…"
+                  placeholder="Ask a question about your library…"
                   rows={1}
                   disabled={isSending}
                 />

@@ -14,6 +14,11 @@ type DocumentListResponse = {
   offset: number;
 };
 
+export type TextPreview = {
+  text: string;
+  truncated: boolean;
+};
+
 export class ApiError extends Error {
   documentId?: string;
 
@@ -25,6 +30,41 @@ export class ApiError extends Error {
 }
 
 const API_BASE = "/api/backend";
+const PREVIEWABLE_CONTENT_TYPES = new Set([
+  "application/pdf",
+  "image/gif",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "text/plain",
+]);
+
+export function canPreviewDocument(document: ManagedDocument): boolean {
+  const contentType = document.content_type?.split(";", 1)[0].trim().toLowerCase();
+  return contentType !== undefined && PREVIEWABLE_CONTENT_TYPES.has(contentType);
+}
+
+export function documentContentUrl(
+  documentId: string,
+  download = false,
+): string {
+  const path = `${API_BASE}/documents/${encodeURIComponent(documentId)}/content`;
+  return download ? `${path}?download=true` : path;
+}
+
+export async function getTextPreview(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<TextPreview> {
+  const response = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(documentId)}/text-preview`,
+    { cache: "no-store", signal },
+  );
+  if (!response.ok) {
+    return throwApiError(response);
+  }
+  return response.json() as Promise<TextPreview>;
+}
 
 async function throwApiError(response: Response): Promise<never> {
   let payload: { detail?: string | { message?: string; document_id?: string } } | null =
@@ -87,6 +127,24 @@ export async function deleteDocument(documentId: string): Promise<void> {
   if (!response.ok) {
     return throwApiError(response);
   }
+}
+
+export async function renameDocument(
+  documentId: string,
+  filename: string,
+): Promise<ManagedDocument> {
+  const response = await fetch(
+    `${API_BASE}/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename }),
+    },
+  );
+  if (!response.ok) {
+    return throwApiError(response);
+  }
+  return response.json() as Promise<ManagedDocument>;
 }
 
 export async function retryDocument(documentId: string): Promise<ManagedDocument> {

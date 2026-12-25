@@ -7,12 +7,17 @@ import {
   useRef,
   useState,
   type DragEvent,
+  type MouseEvent,
 } from "react";
 import Link from "next/link";
 import {
   ApiError,
+  canPreviewDocument,
   deleteDocument,
+  documentContentUrl,
+  getTextPreview,
   listDocuments,
+  renameDocument,
   retryDocument,
   uploadDocument,
   type ManagedDocument,
@@ -33,11 +38,19 @@ function formatDate(value: string): string {
 }
 
 function formatFileType(document: ManagedDocument): string {
-  if (document.content_type) {
-    return document.content_type.split(";")[0];
-  }
+  const contentType = document.content_type?.split(";")[0].trim().toLowerCase();
+  const labels: Record<string, string> = {
+    "application/pdf": "PDF document",
+    "image/gif": "GIF image",
+    "image/jpeg": "JPEG image",
+    "image/png": "PNG image",
+    "image/webp": "WebP image",
+    "text/plain": "Plain text",
+  };
+  if (contentType && labels[contentType]) return labels[contentType];
   const extension = document.filename.split(".").pop();
-  return extension && extension !== document.filename ? extension.toUpperCase() : "File";
+  if (extension && extension !== document.filename) return extension.toUpperCase();
+  return contentType ?? "File";
 }
 
 function statusLabel(status: string): string {
@@ -55,11 +68,27 @@ function statusLabel(status: string): string {
   }
 }
 
+function isPlainTextDocument(document: ManagedDocument): boolean {
+  return document.content_type?.split(";")[0].trim().toLowerCase() === "text/plain";
+}
+
+function closeOptionsMenu(event: MouseEvent<HTMLButtonElement>) {
+  event.currentTarget.closest("details")?.removeAttribute("open");
+}
+
 export default function WorkspacePage() {
   const fileInput = useRef<HTMLInputElement>(null);
   const uploadDialog = useRef<HTMLDialogElement>(null);
   const uploadTrigger = useRef<HTMLButtonElement>(null);
+  const previewDialog = useRef<HTMLDialogElement>(null);
+  const previewTrigger = useRef<HTMLElement | null>(null);
+  const textPreviewRequest = useRef<AbortController | null>(null);
   const [documents, setDocuments] = useState<ManagedDocument[]>([]);
+  const [previewDocument, setPreviewDocument] = useState<ManagedDocument | null>(null);
+  const [textPreview, setTextPreview] = useState<string | null>(null);
+  const [isTextPreviewLoading, setIsTextPreviewLoading] = useState(false);
+  const [textPreviewTruncated, setTextPreviewTruncated] = useState(false);
+  const [textPreviewError, setTextPreviewError] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isUploadDialogOpen, setIsUploadDialogOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -69,6 +98,7 @@ export default function WorkspacePage() {
   const [hasMore, setHasMore] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
@@ -89,6 +119,26 @@ export default function WorkspacePage() {
       uploadTrigger.current?.focus();
     }
   }, [isUploadDialogOpen]);
+
+  useEffect(() => {
+    const dialog = previewDialog.current;
+    if (!dialog) return;
+
+    if (previewDocument && !dialog.open) {
+      dialog.showModal();
+      dialog.querySelector<HTMLButtonElement>("[data-preview-close]")?.focus();
+    } else if (!previewDocument && dialog.open) {
+      dialog.close();
+      previewTrigger.current?.focus();
+    }
+  }, [previewDocument]);
+
+  useEffect(
+    () => () => {
+      textPreviewRequest.current?.abort();
+    },
+    [],
+  );
 
   const refreshDocuments = useCallback(async () => {
     setIsRefreshing(true);
@@ -210,6 +260,7 @@ export default function WorkspacePage() {
   const handleDelete = async (document: ManagedDocument) => {
     if (
       deletingId ||
+      renamingId ||
       retryingId ||
       !window.confirm(`Delete "${document.filename}" and its indexed content?`)
     ) {
@@ -232,7 +283,7 @@ export default function WorkspacePage() {
   };
 
   const handleRetry = async (document: ManagedDocument) => {
-    if (deletingId || retryingId) return;
+    if (deletingId || renamingId || retryingId) return;
     setRetryingId(document.id);
     setPageError("");
     setNotice("");
@@ -248,6 +299,97 @@ export default function WorkspacePage() {
       );
     } finally {
       setRetryingId(null);
+    }
+  };
+
+  const handleRename = async (document: ManagedDocument) => {
+    if (deletingId || renamingId || retryingId || document.status === "deleting") {
+      return;
+    }
+    const filename = window.prompt("Rename document", document.filename);
+    if (filename === null) return;
+    const cleanFilename = filename.trim();
+    const extensionIndex = document.filename.lastIndexOf(".");
+    const extension =
+      extensionIndex > 0 && extensionIndex < document.filename.length - 1
+        ? document.filename.slice(extensionIndex)
+        : "";
+    if (
+      !cleanFilename ||
+      cleanFilename.length > 255 ||
+      cleanFilename.includes("/") ||
+      cleanFilename.includes("\\") ||
+      (extension &&
+        !cleanFilename.toLowerCase().endsWith(extension.toLowerCase()))
+    ) {
+      setPageError(
+        extension
+          ? `Enter a filename of up to 255 characters and keep the ${extension} extension.`
+          : "Enter a valid filename of up to 255 characters without path separators.",
+      );
+      return;
+    }
+
+    setRenamingId(document.id);
+    setPageError("");
+    setNotice("");
+    try {
+      const renamed = await renameDocument(document.id, cleanFilename);
+      setDocuments((current) =>
+        current.map((item) => (item.id === renamed.id ? renamed : item)),
+      );
+      setNotice(`${document.filename} was renamed to ${renamed.filename}.`);
+    } catch (error) {
+      setPageError(
+        error instanceof Error ? error.message : "Could not rename the document.",
+      );
+    } finally {
+      setRenamingId(null);
+    }
+  };
+
+  const closePreview = () => {
+    textPreviewRequest.current?.abort();
+    textPreviewRequest.current = null;
+    setIsTextPreviewLoading(false);
+    setPreviewDocument(null);
+  };
+
+  const openPreview = async (
+    document: ManagedDocument,
+    trigger: HTMLElement,
+  ) => {
+    textPreviewRequest.current?.abort();
+    previewTrigger.current = trigger;
+    setPreviewDocument(document);
+    setTextPreview(null);
+    setTextPreviewTruncated(false);
+    setTextPreviewError("");
+
+    if (!isPlainTextDocument(document)) {
+      setIsTextPreviewLoading(false);
+      return;
+    }
+
+    const request = new AbortController();
+    textPreviewRequest.current = request;
+    setIsTextPreviewLoading(true);
+    try {
+      const result = await getTextPreview(document.id, request.signal);
+      if (request.signal.aborted) return;
+      setTextPreview(result.text);
+      setTextPreviewTruncated(result.truncated);
+    } catch (error) {
+      if (!request.signal.aborted) {
+        setTextPreviewError(
+          error instanceof Error ? error.message : "The text preview could not be loaded.",
+        );
+      }
+    } finally {
+      if (!request.signal.aborted) {
+        textPreviewRequest.current = null;
+        setIsTextPreviewLoading(false);
+      }
     }
   };
 
@@ -454,8 +596,15 @@ export default function WorkspacePage() {
                   )}
                 </div>
               ) : (
-                visibleDocuments.map((document) => (
-                  <article className="document-row" key={document.id}>
+                visibleDocuments.map((document) => {
+                  const isBusy =
+                    deletingId !== null ||
+                    renamingId !== null ||
+                    retryingId !== null;
+                  const isDeleting = deletingId === document.id;
+                  const isRenaming = renamingId === document.id;
+                  const isRetrying = retryingId === document.id;
+                  return <article className="document-row" key={document.id}>
                     <span className="document-icon" aria-hidden="true">
                       <svg viewBox="0 0 24 24" fill="none">
                         <path d="M7 3.75h7.1L19 8.7v11.55H7a2 2 0 0 1-2-2v-12.5a2 2 0 0 1 2-2Z" stroke="currentColor" strokeWidth="1.55" strokeLinejoin="round" />
@@ -480,36 +629,92 @@ export default function WorkspacePage() {
                       </span>
                     </div>
                     <div className="document-actions">
-                      {document.status === "failed" && (
-                        <button
-                          className="retry-button"
-                          type="button"
-                          aria-label={`Retry processing ${document.filename}`}
-                          disabled={deletingId !== null || retryingId !== null}
-                          onClick={() => void handleRetry(document)}
+                      <details className="row-options" name="document-options">
+                        <summary
+                          aria-label={`More options for document: ${document.filename}`}
+                          title="More options"
                         >
-                          {retryingId === document.id ? "Retrying" : "Retry"}
-                        </button>
-                      )}
-                      <button
-                        className="icon-button delete-button"
-                        type="button"
-                        aria-label={`Delete ${document.filename}`}
-                        title="Delete document"
-                        disabled={deletingId !== null || retryingId !== null}
-                        onClick={() => void handleDelete(document)}
-                      >
-                        {deletingId === document.id ? (
-                          <span className="spinner dark-spinner" />
-                        ) : (
-                          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
-                            <path d="M4.5 6h11m-9.5 0 .6 9.1a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9L14 6m-6.5 0V4.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V6m-4 3v4m3-4v4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+                          <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                            <circle cx="10" cy="4.5" r="1.2" />
+                            <circle cx="10" cy="10" r="1.2" />
+                            <circle cx="10" cy="15.5" r="1.2" />
                           </svg>
-                        )}
-                      </button>
+                        </summary>
+                        <div
+                          className="row-options-menu"
+                          role="group"
+                          aria-label={`Document actions for ${document.filename}`}
+                        >
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              closeOptionsMenu(event);
+                              void handleRename(document);
+                            }}
+                            disabled={isBusy || document.status === "deleting"}
+                          >
+                            {isRenaming ? "Saving…" : "Edit"}
+                          </button>
+                          {document.status === "ready" &&
+                          canPreviewDocument(document) ? (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                const trigger =
+                                  event.currentTarget
+                                    .closest("details")
+                                    ?.querySelector("summary") ?? event.currentTarget;
+                                closeOptionsMenu(event);
+                                void openPreview(document, trigger);
+                              }}
+                              disabled={isBusy}
+                            >
+                              View
+                            </button>
+                          ) : document.status === "ready" ? (
+                            <a
+                              href={documentContentUrl(document.id, true)}
+                              onClick={(event) => {
+                                event.currentTarget
+                                  .closest("details")
+                                  ?.removeAttribute("open");
+                              }}
+                            >
+                              Download
+                            </a>
+                          ) : (
+                            <button type="button" disabled>
+                              View
+                            </button>
+                          )}
+                          {document.status === "failed" && (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                closeOptionsMenu(event);
+                                void handleRetry(document);
+                              }}
+                              disabled={isBusy}
+                            >
+                              {isRetrying ? "Retrying…" : "Retry"}
+                            </button>
+                          )}
+                          <button
+                            className="row-options-danger"
+                            type="button"
+                            onClick={(event) => {
+                              closeOptionsMenu(event);
+                              void handleDelete(document);
+                            }}
+                            disabled={isBusy || document.status === "deleting"}
+                          >
+                            {isDeleting ? "Deleting…" : "Delete"}
+                          </button>
+                        </div>
+                      </details>
                     </div>
-                  </article>
-                ))
+                  </article>;
+                })
               )}
             </div>
 
@@ -524,6 +729,95 @@ export default function WorkspacePage() {
               </button>
             )}
           </section>
+
+          <dialog
+            ref={previewDialog}
+            className="preview-dialog"
+            aria-labelledby="preview-heading"
+            onCancel={(event) => {
+              event.preventDefault();
+              closePreview();
+            }}
+            onClose={closePreview}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                closePreview();
+              }
+            }}
+          >
+            {previewDocument && (
+              <>
+                <div className="preview-dialog-header">
+                  <div className="preview-heading">
+                    <h2 id="preview-heading" title={previewDocument.filename}>
+                      {previewDocument.filename}
+                    </h2>
+                    <span className="preview-type">
+                      {formatFileType(previewDocument)}
+                    </span>
+                  </div>
+                  <div className="preview-actions">
+                    <a
+                      className="secondary-button preview-download-button"
+                      href={documentContentUrl(previewDocument.id, true)}
+                      aria-label={`Download original ${previewDocument.filename}`}
+                    >
+                      Download
+                    </a>
+                    <button
+                      className="icon-button dialog-close preview-close"
+                      type="button"
+                      data-preview-close
+                      aria-label="Close document preview"
+                      onClick={closePreview}
+                    >
+                      <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                        <path d="m5 5 10 10M15 5 5 15" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                {isPlainTextDocument(previewDocument) ? (
+                  <div
+                    className="text-preview"
+                    role="region"
+                    aria-label={`Text preview of ${previewDocument.filename}`}
+                  >
+                    {isTextPreviewLoading ? (
+                      <div className="text-preview-state" role="status">
+                        Loading text preview…
+                      </div>
+                    ) : textPreviewError ? (
+                      <div className="text-preview-state error-message" role="alert">
+                        {textPreviewError}
+                      </div>
+                    ) : (
+                      <>
+                        <pre>{textPreview}</pre>
+                        {textPreviewTruncated && (
+                          <p className="preview-truncated">
+                            Preview limited to the first 128 KB. Download the original
+                            to read the complete document.
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                    <iframe
+                      className="document-preview-frame"
+                      src={documentContentUrl(previewDocument.id)}
+                      title={`Preview of ${previewDocument.filename}`}
+                    />
+                    <p className="preview-hint">
+                      If the preview is unavailable in your browser, download the original file.
+                    </p>
+                  </>
+                )}
+              </>
+            )}
+          </dialog>
 
           <dialog
             ref={uploadDialog}
